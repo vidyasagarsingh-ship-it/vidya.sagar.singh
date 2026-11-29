@@ -31,9 +31,8 @@ st.caption("Screen index constituents, inspect rule-based candidates, and review
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_constituents(index_name):
-    url = INDEX_URLS[index_name]
     response = requests.get(
-        url,
+        INDEX_URLS[index_name],
         headers={"User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*"},
         timeout=30,
     )
@@ -109,16 +108,9 @@ def add_signals(frame, mode):
     return df
 
 def run_backtest(symbol, df, mode, cost_bps, from_date, to_date):
-    """Enter next open; trail RSI after it reaches 60; sell on RSI cross under 60 at/above cost-adjusted breakeven.
-
-    If the exit signal happens below breakeven, keep the position open until a later
-    close is at/above breakeven. If not reached in downloaded history, report OPEN
-    and show mark-to-market P/L rather than pretending the loss does not exist.
-    """
     trades = []
     signal_positions = np.flatnonzero(df["signal"].fillna(False).to_numpy())
     cost_fraction = cost_bps / 10_000
-
     for signal_pos in signal_positions:
         signal_date = df.index[signal_pos].date()
         if signal_date < from_date or signal_date > to_date:
@@ -129,51 +121,48 @@ def run_backtest(symbol, df, mode, cost_bps, from_date, to_date):
         entry_price = float(df.iloc[entry_pos]["Open"])
         if not np.isfinite(entry_price) or entry_price <= 0:
             continue
-
-        break_even_price = entry_price * (1 + cost_fraction)
+        breakeven = entry_price * (1 + cost_fraction)
         exit_pos = None
         exit_price = None
-        exit_reason = "OPEN — RSI exit/breakeven not reached"
         rsi_armed = False
         rsi_exit_seen = False
-
+        exit_reason = "OPEN — waiting for RSI exit at breakeven or better"
         for pos in range(entry_pos, len(df)):
             bar = df.iloc[pos]
-            prior_rsi = float(df.iloc[pos - 1]["rsi"]) if pos > entry_pos else np.nan
             current_rsi = float(bar["rsi"]) if pd.notna(bar["rsi"]) else np.nan
-            close_price = float(bar["Close"])
+            prior_rsi = float(df.iloc[pos - 1]["rsi"]) if pos > entry_pos and pd.notna(df.iloc[pos - 1]["rsi"]) else np.nan
             if np.isfinite(current_rsi) and current_rsi >= 60:
                 rsi_armed = True
             if rsi_armed and np.isfinite(prior_rsi) and np.isfinite(current_rsi) and prior_rsi >= 60 and current_rsi < 60:
                 rsi_exit_seen = True
-            if rsi_exit_seen and close_price >= break_even_price:
-                exit_pos = pos
-                exit_price = close_price
-                exit_reason = "Trailing RSI < 60; breakeven protected"
+            close_price = float(bar["Close"])
+            if rsi_exit_seen and close_price >= breakeven:
+                exit_pos, exit_price = pos, close_price
+                exit_reason = "RSI crossed below 60; breakeven protected"
                 break
-
         last_pos = exit_pos if exit_pos is not None else len(df) - 1
-        mark_price = float(df.iloc[last_pos]["Close"])
-        trade_price = exit_price if exit_price is not None else mark_price
-        pnl_pct = (trade_price / entry_price - 1 - cost_fraction) * 100
-        held = max(1, last_pos - entry_pos + 1)
+        marked_price = exit_price if exit_price is not None else float(df.iloc[last_pos]["Close"])
+        pnl_pct = (marked_price / entry_price - 1 - cost_fraction) * 100
         trades.append({
             "Stock": symbol,
             "Entry signal": f"{mode} signal",
             "Signal date": signal_date,
             "Entry date": df.index[entry_pos].date(),
             "Entry price": round(entry_price, 2),
-            "Exit date": df.index[last_pos].date() if exit_pos is not None else "—",
-            "Exit price / last close": round(trade_price, 2),
-            "Holding days": held,
+            "Exit date": df.index[last_pos].date() if exit_pos is not None else "Open",
+            "Exit price / last close": round(marked_price, 2),
+            "Holding days": max(1, last_pos - entry_pos + 1),
             "Trade P/L %": round(pnl_pct, 2),
-            "P/L status": "Realized" if exit_pos is not None else "Unrealized — still open",
+            "P/L status": "Realized" if exit_pos is not None else "Unrealized — open",
             "Exit rule/status": exit_reason,
         })
     return trades
 
 with st.sidebar:
     st.header("Screener settings")
+    if st.button("🔄 Refresh market data", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
     strategy = st.selectbox("Entry strategy", ["Early", "Momentum"])
     universe = st.selectbox("Stock universe", ["Nifty 50", "Nifty 100", "Nifty Midcap 100", "Nifty Smallcap 100", "Nifty Smallcap 250", "Nifty 500", "Enter symbols"])
     period = st.selectbox("Historical prices", ["1y", "2y", "5y"], index=1)
@@ -188,56 +177,73 @@ try:
         symbols = load_constituents(universe)
 except Exception as exc:
     st.error(f"Could not load {universe} constituents: {exc}")
-    st.info("You can select Enter symbols as a temporary alternative. Index membership is fetched from NSE Indices constituent files.")
+    st.info("You can select Enter symbols as an alternative. Index membership is fetched from NSE Indices constituent files.")
     st.stop()
 symbols = list(dict.fromkeys(symbols))
 if not symbols:
     st.warning("No symbols found for this selection.")
     st.stop()
 
-st.info(f"Universe: **{universe}** · {len(symbols)} symbols · Strategy: **{strategy}** · Market data: Yahoo Finance")
+st.info(f"Universe: **{universe}** · {len(symbols)} symbols · Strategy: **{strategy}** · Daily price source: Yahoo Finance")
 with st.spinner(f"Downloading daily prices for {len(symbols)} stocks. Larger universes may take several minutes..."):
     prices = get_prices(tuple(symbols), period)
 if not prices:
     st.error("No price data was returned. Check the connection and try again later.")
     st.stop()
-
 scored = {symbol: add_signals(frame, strategy) for symbol, frame in prices.items()}
-latest_date = max(frame.index[-1].date() for frame in scored.values())
-first_date = min(frame.index[0].date() for frame in scored.values())
+latest_market_date = max(frame.index[-1].date() for frame in scored.values())
+st.caption(f"Latest available price date: **{latest_market_date}**. Daily prices may appear after the NSE market closes and can be delayed by the data provider.")
+
+st.subheader(f"New signals — latest available session ({strategy})")
+current_rows = []
+recent_rows = []
+for symbol, df in scored.items():
+    signal_dates = np.flatnonzero(df["signal"].fillna(False).to_numpy())
+    if len(signal_dates) == 0:
+        continue
+    latest_signal_pos = int(signal_dates[-1])
+    signal_date = df.index[latest_signal_pos].date()
+    latest = df.iloc[latest_signal_pos]
+    previous = df.iloc[latest_signal_pos - 1]
+    row = {
+        "Stock": symbol,
+        "Signal date": signal_date,
+        "Close": round(float(latest["Close"]), 2),
+        "Change %": round((float(latest["Close"]) / float(previous["Close"]) - 1) * 100, 2),
+        "RSI": round(float(latest["rsi"]), 1),
+        "Volume x average": round(float(latest["vol_ratio"]), 2),
+        "Signal-day low (reference)": round(float(latest["Low"]), 2),
+        "Signal status": "New today" if signal_date == latest_market_date else f"Recent — {signal_date}",
+    }
+    if signal_date == latest_market_date:
+        current_rows.append(row)
+    elif latest_signal_pos >= len(df) - 6:
+        recent_rows.append(row)
+
+if current_rows:
+    current_df = pd.DataFrame(current_rows).sort_values("Volume x average", ascending=False)
+    st.success(f"{len(current_df)} new signal(s) on {latest_market_date}.")
+    st.dataframe(current_df, use_container_width=True, hide_index=True)
+    st.download_button("⬇ Download new signals CSV", current_df.to_csv(index=False).encode("utf-8"), f"{strategy.lower()}_new_signals.csv", "text/csv")
+else:
+    st.info(f"No new signal was found on the latest available session ({latest_market_date}). Check back after the next completed market session or use Refresh market data.")
+    if recent_rows:
+        st.markdown("**Recent signals from the previous five sessions**")
+        recent_df = pd.DataFrame(recent_rows).sort_values(["Signal date", "Volume x average"], ascending=[False, False])
+        st.dataframe(recent_df, use_container_width=True, hide_index=True)
+        st.download_button("⬇ Download recent signals CSV", recent_df.to_csv(index=False).encode("utf-8"), f"{strategy.lower()}_recent_signals.csv", "text/csv")
+
+st.subheader("Backtest trades")
+st.markdown("**Entry:** next trading session open after an entry signal. **Exit:** after RSI reaches 60, exit on its cross below 60 only when the close is at or above estimated cost-adjusted breakeven. Otherwise, the trade stays open and unrealized P/L is shown.")
+st.warning("No exit rule can guarantee a profit. Open trades can show negative unrealized P/L; this app does not hide losses or force profitable exits.")
 with st.sidebar:
     st.subheader("Backtest range")
-    date_range = st.date_input("Signal dates", value=(first_date, latest_date), min_value=first_date, max_value=latest_date)
+    earliest = min(frame.index[0].date() for frame in scored.values())
+    date_range = st.date_input("Signal dates", value=(earliest, latest_market_date), min_value=earliest, max_value=latest_market_date)
 if isinstance(date_range, tuple) and len(date_range) == 2:
     start_date, end_date = date_range
 else:
     start_date = end_date = date_range
-
-st.subheader(f"Current {strategy} candidates")
-candidate_rows = []
-for symbol, df in scored.items():
-    latest = df.iloc[-1]
-    if bool(latest["signal"]):
-        previous = df.iloc[-2]
-        candidate_rows.append({
-            "Stock": symbol,
-            "Signal date": df.index[-1].date(),
-            "Close": round(float(latest["Close"]), 2),
-            "Change %": round((float(latest["Close"]) / float(previous["Close"]) - 1) * 100, 2),
-            "RSI": round(float(latest["rsi"]), 1),
-            "Volume x average": round(float(latest["vol_ratio"]), 2),
-            "Signal-day low (reference)": round(float(latest["Low"]), 2),
-        })
-if candidate_rows:
-    candidate_df = pd.DataFrame(candidate_rows).sort_values("Volume x average", ascending=False)
-    st.dataframe(candidate_df, use_container_width=True, hide_index=True)
-    st.download_button("⬇ Download candidates CSV", candidate_df.to_csv(index=False).encode("utf-8"), f"{strategy.lower()}_candidates.csv", "text/csv")
-else:
-    st.info("No stocks matched the selected strategy on the latest available session.")
-
-st.subheader("Backtest trades")
-st.markdown("**Entry:** next trading session open after an entry signal. **Exit:** after RSI has reached 60, trail it and exit on a cross below 60 only when the close is at/above the estimated cost-adjusted breakeven. If that condition has not occurred by the end of available data, the trade is marked *open* and its unrealized P/L is shown.")
-st.warning("A rule cannot guarantee that a trade never loses. An open trade may show negative unrealized P/L and can remain open for a long time; the backtest does not hide this or force a profitable exit.")
 all_trades = []
 for symbol, df in scored.items():
     all_trades.extend(run_backtest(symbol, df, strategy, cost_bps, start_date, end_date))
@@ -249,7 +255,7 @@ if all_trades:
     c1.metric("Signals / trades", len(trades_df))
     c2.metric("Realized", len(realized))
     c3.metric("Still open", len(open_trades))
-    c4.metric("Avg realized P/L", f"{realized['Trade P/L %'].mean():.2f}%" if not realized.empty else "—")
+    c4.metric("Average realized P/L", f"{realized['Trade P/L %'].mean():.2f}%" if not realized.empty else "—")
     st.dataframe(trades_df.sort_values(["Signal date", "Stock"], ascending=[False, True]), use_container_width=True, hide_index=True, column_config={
         "Trade P/L %": st.column_config.NumberColumn(format="%.2f%%"),
         "Entry price": st.column_config.NumberColumn(format="%.2f"),
@@ -258,5 +264,4 @@ if all_trades:
     st.download_button("⬇ Download backtest CSV", trades_df.to_csv(index=False).encode("utf-8"), f"{strategy.lower()}_backtest.csv", "text/csv")
 else:
     st.info("No eligible entry signals in this date range. Try a longer history or another index universe.")
-
-st.caption("Index membership is retrieved from NSE Indices constituent files; price history is supplied by Yahoo Finance. Historical results are illustrative, may omit survivorship and execution effects, and are not investment advice.")
+st.caption("Index membership comes from constituent files; historical prices are from Yahoo Finance. Historical results are illustrative and are not investment advice.")
